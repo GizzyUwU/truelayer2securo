@@ -17,9 +17,11 @@ import datetime as dt
 import functools
 import ipaddress
 import json
+import os
 import random
 import struct
 import sys
+import time
 import traceback
 import urllib.error
 import urllib.parse
@@ -30,6 +32,101 @@ from contextlib import suppress
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from functools import lru_cache
 from typing import Any
+
+import tempfile
+
+
+class RefreshLock:
+    """File-based lock to prevent concurrent refresh token rotations.
+    
+    When multiple syncs run concurrently (e.g., user clicking sync button
+    while a scheduled sync is running), they can race to refresh the same
+    refresh token. Lloyds and other banks invalidate the old refresh token
+    immediately when issuing a new one, so the second sync fails with
+    invalid_grant. This lock ensures only one refresh happens at a time.
+    """
+    
+    def __init__(self, client_id: str):
+        # Use a hash of client_id to create a unique lockfile per connection
+        import hashlib
+        lock_id = hashlib.sha256(client_id.encode()).hexdigest()[:16]
+        self.lockfile = os.path.join(
+            tempfile.gettempdir(),
+            f"truelayer_refresh_{lock_id}.lock"
+        )
+        self.timeout = 30  # seconds
+        self._fd = None
+    
+    def acquire(self) -> bool:
+        """Try to acquire the lock. Returns True if successful, False if timeout."""
+        start = time.monotonic()
+        while True:
+            try:
+                # Try to create the lockfile exclusively
+                self._fd = os.open(
+                    self.lockfile,
+                    os.O_CREAT | os.O_EXCL | os.O_RDWR,
+                    0o600
+                )
+                # Write PID for debugging
+                os.write(self._fd, str(os.getpid()).encode())
+                return True
+            except FileExistsError:
+                # Lock already exists - check if it's stale
+                try:
+                    with open(self.lockfile, 'r') as f:
+                        pid = int(f.read().strip())
+                    # Check if process still exists
+                    os.kill(pid, 0)
+                    # Process exists, wait
+                except (ValueError, ProcessLookupError, PermissionError):
+                    # Stale lock or can't read - remove and retry
+                    try:
+                        os.unlink(self.lockfile)
+                    except FileNotFoundError:
+                        pass
+                    continue
+                
+                # Check timeout
+                if time.monotonic() - start > self.timeout:
+                    return False
+                
+                # Wait a bit before retrying
+                time.sleep(0.1)
+    
+    def release(self):
+        """Release the lock."""
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+        try:
+            os.unlink(self.lockfile)
+        except FileNotFoundError:
+            pass
+    
+    def __enter__(self):
+        if not self.acquire():
+            raise TimeoutError("Could not acquire refresh lock - another sync may be running")
+        return self
+    
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.release()
+        return False
+
+
+# Global lock registry to reuse locks for the same client_id
+_refresh_locks = {}
+
+
+def _get_refresh_lock(client_id: str) -> RefreshLock:
+    """Get or create a refresh lock for this client."""
+    if client_id not in _refresh_locks:
+        _refresh_locks[client_id] = RefreshLock(client_id)
+    return _refresh_locks[client_id]
+
 
 DEFAULT_SCOPES = "accounts balance transactions cards offline_access"
 DEFAULT_PROVIDERS = "uk-cs-mock uk-ob-all uk-oauth-all"
@@ -804,31 +901,65 @@ def _post_token(client_id: str, form: dict[str, str]) -> dict[str, Any]:
 
 def _refresh_token(client_id: str, client_secret: str, refresh: str) -> tuple[str, dict[str, str]]:
     """Exchange a refresh token for a new access token and the secrets to keep."""
-    data = _post_token(
-        client_id,
-        {
-            "grant_type": "refresh_token",
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "refresh_token": refresh,
-        },
-    )
-    new_access = data.get("access_token")
-    if not isinstance(new_access, str) or not new_access:
-        raise UpstreamError(None, "TrueLayer returned no access token when refreshing")
-    expires_in = data.get("expires_in", 3600)
-    try:
-        seconds = int(expires_in)
-    except (TypeError, ValueError):
-        seconds = 3600
-    expires_at = (dt.datetime.now(dt.UTC) + dt.timedelta(seconds=seconds)).isoformat()
-    patch = {
-        "access_token": new_access,
-        # TrueLayer may omit this on refresh; the old token is still valid then.
-        "refresh_token": str(data.get("refresh_token") or refresh),
-        "expires_at": expires_at,
-    }
-    return new_access, patch
+    # Use a file-based lock to prevent concurrent refresh attempts.
+    # This fixes the issue where clicking sync while a scheduled sync is running
+    # causes both to try refreshing the same token simultaneously.
+    lock = _get_refresh_lock(client_id)
+    with lock:
+        try:
+            data = _post_token(
+                client_id,
+                {
+                    "grant_type": "refresh_token",
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "refresh_token": refresh,
+                },
+            )
+        except NeedsAuth as exc:
+            # Lloyds and some other banks revoke consent more aggressively when they
+            # see refresh token reuse. If the refresh fails with invalid_grant but
+            # the error message mentions the refresh token specifically, it's likely
+            # a race condition (two syncs refreshing simultaneously) rather than
+            # genuine consent expiry.
+            error_msg = str(exc).lower()
+            if "invalid_grant" in error_msg or "refresh_token" in error_msg:
+                # Re-raise as a more specific error so Securo can distinguish
+                raise NeedsAuth(
+                    f"TrueLayer refresh token rejected; this bank may have revoked consent. "
+                    f"Reconnect in Securo. (Original: {exc})"
+                ) from None
+            raise
+        
+        new_access = data.get("access_token")
+        if not isinstance(new_access, str) or not new_access:
+            raise UpstreamError(None, "TrueLayer returned no access token when refreshing")
+        expires_in = data.get("expires_in", 3600)
+        try:
+            seconds = int(expires_in)
+        except (TypeError, ValueError):
+            seconds = 3600
+        expires_at = (dt.datetime.now(dt.UTC) + dt.timedelta(seconds=seconds)).isoformat()
+        
+        # Track if TrueLayer rotated the refresh token
+        new_refresh = data.get("refresh_token")
+        rotated = new_refresh and new_refresh != refresh
+        
+        patch = {
+            "access_token": new_access,
+            # TrueLayer may omit this on refresh; the old token is still valid then.
+            "refresh_token": str(new_refresh or refresh),
+            "expires_at": expires_at,
+        }
+        
+        if rotated:
+            print(
+                f"truelayer_plugin._refresh_token: refresh token rotated for client_id={client_id}",
+                file=sys.stderr,
+                flush=True,
+            )
+        
+        return new_access, patch
 
 
 def _expiry(value: Any) -> dt.datetime | None:
@@ -1218,6 +1349,42 @@ class Plugin:
         since = _resolve_since(params.get("since"), _history_days(context), today)
         card_kind = _card_kind(context)
 
+        # Check consent status early via /me to detect expiry before data calls fail.
+        # This gives a cleaner error and allows proactive warnings before consent expires.
+        me_payload: dict[str, Any] | None = None
+        with suppress(NeedsAuth, RateLimited, UpstreamError, ValueError, TypeError, KeyError):
+            me_payload = _fetch_balance(f"{api}/data/v1/me", token, psu_ip)
+        
+        if me_payload:
+            consent_status = me_payload.get("consent_status")
+            consent_expires_at = me_payload.get("consent_expires_at")
+            
+            # If consent is already expired, fail fast before attempting data calls
+            if consent_status and str(consent_status).lower() in ("expired", "revoked"):
+                raise NeedsAuth("TrueLayer consent has expired; reconnect this bank in Securo.")
+            
+            # Warn if consent is about to expire (within 7 days)
+            if consent_expires_at:
+                try:
+                    expiry_str = str(consent_expires_at)
+                    expiry = dt.datetime.fromisoformat(expiry_str.replace("Z", "+00:00"))
+                    if expiry.tzinfo is None:
+                        expiry = expiry.replace(tzinfo=dt.timezone.utc)
+                    days_until_expiry = (expiry - dt.datetime.now(dt.UTC)).days
+                    if 0 <= days_until_expiry <= 7:
+                        state["consent_warning"] = (
+                            f"Consent expires in {days_until_expiry} day{'s' if days_until_expiry != 1 else ''}. "
+                            "Please reconnect soon to avoid interruption."
+                        )
+                except (ValueError, AttributeError):
+                    pass
+            
+            # Store consent metadata
+            if consent_status is not None:
+                state["consent_status"] = str(consent_status)
+            if consent_expires_at is not None:
+                state["consent_expires_at"] = str(consent_expires_at)
+
         # Account and card feeds are separate at TrueLayer. Fetch once per
         # account, reusing the result for all of Securo's downstream matching.
         sources: list[tuple[dict[str, Any], bool, str]] = []
@@ -1340,17 +1507,6 @@ class Plugin:
             if transactions is not None:
                 account["transactions"] = transactions
             accounts.append(account)
-
-        # Connection metadata is best effort: a /me failure never costs us a
-        # successful account fetch (and never loses a rotated refresh token).
-        me_payload: dict[str, Any] | None = None
-        with suppress(NeedsAuth, RateLimited, UpstreamError, ValueError, TypeError, KeyError):
-            me_payload = _fetch_balance(f"{api}/data/v1/me", token, psu_ip)
-        if me_payload:
-            if me_payload.get("consent_status") is not None:
-                state["consent_status"] = str(me_payload.get("consent_status"))
-            if me_payload.get("consent_expires_at") is not None:
-                state["consent_expires_at"] = str(me_payload.get("consent_expires_at"))
 
         state["balances"] = balances
         state["last_sync"] = today.isoformat()
