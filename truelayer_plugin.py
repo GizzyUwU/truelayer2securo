@@ -1452,7 +1452,51 @@ class Plugin:
                         else item
                         for item in feed
                     ]
-                    feed.extend(_as_pending(item) for item in pending)
+                    
+                    # When a pending transaction settles, TrueLayer often assigns it a new
+                    # transaction_id. Match by amount, date proximity, and merchant to detect
+                    # duplicates and keep only the posted version.
+                    posted_items = [item for item in feed if str(item.get("status") or "").lower() != "pending"]
+                    pending_to_keep = []
+                    
+                    for pending_item in pending:
+                        pending_amount = pending_item.get("amount")
+                        pending_date_str = pending_item.get("timestamp", "")[:10]
+                        pending_merchant = str(pending_item.get("merchant_name") or pending_item.get("description") or "").lower()
+                        
+                        # Try to find a matching posted transaction
+                        matched = False
+                        for posted_item in posted_items:
+                            posted_amount = posted_item.get("amount")
+                            posted_date_str = posted_item.get("timestamp", "")[:10]
+                            posted_merchant = str(posted_item.get("merchant_name") or posted_item.get("description") or "").lower()
+                            
+                            # Match if same amount and either same date or 1-day difference
+                            if pending_amount == posted_amount:
+                                try:
+                                    pending_date = dt.date.fromisoformat(pending_date_str)
+                                    posted_date = dt.date.fromisoformat(posted_date_str)
+                                    date_diff = abs((posted_date - pending_date).days)
+                                    
+                                    # Also check if merchant names overlap significantly
+                                    merchant_match = (
+                                        pending_merchant in posted_merchant
+                                        or posted_merchant in pending_merchant
+                                        or len(set(pending_merchant.split()) & set(posted_merchant.split())) >= 2
+                                    )
+                                    
+                                    if date_diff <= 1 and merchant_match:
+                                        # This pending transaction has settled - skip it
+                                        matched = True
+                                        break
+                                except (ValueError, TypeError):
+                                    pass
+                        
+                        if not matched:
+                            pending_to_keep.append(_as_pending(pending_item))
+                    
+                    feed.extend(pending_to_keep)
+                
                 transactions = map_transactions(
                     feed,
                     external_id,

@@ -1103,6 +1103,176 @@ class RandomGbIpTests(unittest.TestCase):
                 ipaddress.IPv4Address(plugin_module.random_gb_isp_ip())
 
 
+class PendingSettlementTests(unittest.TestCase):
+    """Test that pending transactions are deduplicated when they settle."""
+
+    def setUp(self):
+        refresh = patch.object(plugin_module, "_access_token", return_value=("access-1", {}))
+        refresh.start()
+        self.addCleanup(refresh.stop)
+
+    def test_pending_transaction_removed_when_settled_with_new_id(self):
+        """When a pending transaction settles, TrueLayer often assigns a new transaction_id.
+        The plugin should detect this by matching amount/merchant/date and remove the pending duplicate."""
+        account = {"account_id": "acc-1", "display_name": "Current", "currency": "GBP"}
+        
+        # Posted transaction with new ID (settled version)
+        posted = {
+            "transaction_id": "posted-123",
+            "timestamp": "2026-11-28T10:00:00Z",
+            "amount": -3.15,
+            "transaction_type": "debit",
+            "merchant_name": "SumUp *AM10 RETAIL LTD",
+            "description": "Contactless Payment SumUp *AM10 RETAIL LTD GOOGLE 1947 2026-11-28",
+            "status": "booked",
+        }
+        
+        # Pending transaction with different ID (original pending version)
+        pending = {
+            "transaction_id": "pending-456",
+            "timestamp": "2026-11-27T15:00:00Z",
+            "amount": -3.15,
+            "transaction_type": "debit",
+            "merchant_name": "SumUp *AM10 RETAIL LTD",
+            "description": "POS SumUp *AM10 RETAIL LTD",
+            "status": "pending",
+        }
+
+        def fake_request(url, **kwargs):
+            if url.endswith("/data/v1/accounts"):
+                return {"results": [account]}
+            if url.endswith("/data/v1/cards"):
+                return {"results": []}
+            if "/transactions/pending" in url:
+                return {"results": [pending]}
+            if "/accounts/acc-1/transactions" in url:
+                return {"results": [posted]}
+            if "/accounts/acc-1/balance" in url:
+                return {"results": [{"current": 100.0, "currency": "GBP"}]}
+            if url.endswith("/data/v1/me"):
+                return {"results": []}
+            raise AssertionError(f"unexpected URL: {url}")
+
+        with patch.object(plugin_module, "_request", side_effect=fake_request):
+            result = plugin_module.plugin.sync({}, valid_context())
+
+        synced = result["data"]["accounts"][0]
+        transactions = synced["transactions"]
+        
+        # Should only have 1 transaction (the posted one), not 2
+        self.assertEqual(len(transactions), 1, "Pending transaction should be deduplicated when settled")
+        self.assertEqual(transactions[0]["status"], "posted")
+        self.assertEqual(transactions[0]["amount"], "3.15")
+        self.assertEqual(transactions[0]["description"], posted["description"])
+
+    def test_pending_transaction_kept_when_not_settled(self):
+        """Pending transactions that haven't settled yet should be kept."""
+        account = {"account_id": "acc-1", "display_name": "Current", "currency": "GBP"}
+        
+        pending = {
+            "transaction_id": "pending-789",
+            "timestamp": "2026-11-28T15:00:00Z",
+            "amount": -5.00,
+            "transaction_type": "debit",
+            "merchant_name": "Coffee Shop",
+            "description": "Coffee Shop London",
+            "status": "pending",
+        }
+
+        def fake_request(url, **kwargs):
+            if url.endswith("/data/v1/accounts"):
+                return {"results": [account]}
+            if url.endswith("/data/v1/cards"):
+                return {"results": []}
+            if "/transactions/pending" in url:
+                return {"results": [pending]}
+            if "/accounts/acc-1/transactions" in url:
+                return {"results": []}  # No posted transactions yet
+            if "/accounts/acc-1/balance" in url:
+                return {"results": [{"current": 100.0, "currency": "GBP"}]}
+            if url.endswith("/data/v1/me"):
+                return {"results": []}
+            raise AssertionError(f"unexpected URL: {url}")
+
+        with patch.object(plugin_module, "_request", side_effect=fake_request):
+            result = plugin_module.plugin.sync({}, valid_context())
+
+        synced = result["data"]["accounts"][0]
+        transactions = synced["transactions"]
+        
+        # Should have 1 pending transaction
+        self.assertEqual(len(transactions), 1)
+        self.assertEqual(transactions[0]["status"], "pending")
+        self.assertEqual(transactions[0]["amount"], "5.00")
+
+    def test_multiple_pending_transactions_only_remove_settled_ones(self):
+        """When multiple pending transactions exist, only remove those that have settled."""
+        account = {"account_id": "acc-1", "display_name": "Current", "currency": "GBP"}
+        
+        # One transaction that has settled (posted)
+        posted = {
+            "transaction_id": "posted-100",
+            "timestamp": "2026-11-28T10:00:00Z",
+            "amount": -10.00,
+            "transaction_type": "debit",
+            "merchant_name": "Supermarket",
+            "description": "Tesco Metro",
+            "status": "booked",
+        }
+        
+        # Pending version of the settled transaction (different ID)
+        pending_settled = {
+            "transaction_id": "pending-200",
+            "timestamp": "2026-11-27T14:00:00Z",
+            "amount": -10.00,
+            "transaction_type": "debit",
+            "merchant_name": "Supermarket",
+            "description": "Tesco",
+            "status": "pending",
+        }
+        
+        # Another pending transaction that hasn't settled yet
+        pending_unsettled = {
+            "transaction_id": "pending-300",
+            "timestamp": "2026-11-28T16:00:00Z",
+            "amount": -7.50,
+            "transaction_type": "debit",
+            "merchant_name": "Restaurant",
+            "description": "Italian Restaurant",
+            "status": "pending",
+        }
+
+        def fake_request(url, **kwargs):
+            if url.endswith("/data/v1/accounts"):
+                return {"results": [account]}
+            if url.endswith("/data/v1/cards"):
+                return {"results": []}
+            if "/transactions/pending" in url:
+                return {"results": [pending_settled, pending_unsettled]}
+            if "/accounts/acc-1/transactions" in url:
+                return {"results": [posted]}
+            if "/accounts/acc-1/balance" in url:
+                return {"results": [{"current": 100.0, "currency": "GBP"}]}
+            if url.endswith("/data/v1/me"):
+                return {"results": []}
+            raise AssertionError(f"unexpected URL: {url}")
+
+        with patch.object(plugin_module, "_request", side_effect=fake_request):
+            result = plugin_module.plugin.sync({}, valid_context())
+
+        synced = result["data"]["accounts"][0]
+        transactions = synced["transactions"]
+        
+        # Should have 2 transactions: 1 posted (settled) + 1 pending (unsettled)
+        self.assertEqual(len(transactions), 2, "Should have posted + 1 pending, not the settled pending duplicate")
+        
+        statuses = {t["status"] for t in transactions}
+        self.assertEqual(statuses, {"posted", "pending"})
+        
+        amounts = sorted([float(t["amount"]) for t in transactions])
+        self.assertEqual(amounts, [7.50, 10.00])
+
+
 class ManifestTests(unittest.TestCase):
     def test_manifest_matches_plugin_and_contract(self):
         root = pathlib.Path(__file__).parent
