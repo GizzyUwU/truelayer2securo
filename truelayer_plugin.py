@@ -74,12 +74,14 @@ class RefreshLock:
             except FileExistsError:
                 # Lock already exists - check if it's stale
                 try:
+                    if time.time() - os.path.getmtime(self.lockfile) > self.timeout * 2:
+                        raise ProcessLookupError  # PIDs are unreliable across containers
                     with open(self.lockfile, 'r') as f:
                         pid = int(f.read().strip())
                     # Check if process still exists
                     os.kill(pid, 0)
                     # Process exists, wait
-                except (ValueError, ProcessLookupError, PermissionError):
+                except (ValueError, ProcessLookupError, PermissionError, OSError):
                     # Stale lock or can't read - remove and retry
                     try:
                         os.unlink(self.lockfile)
@@ -117,15 +119,78 @@ class RefreshLock:
         return False
 
 
-# Global lock registry to reuse locks for the same client_id
-_refresh_locks = {}
-
-
 def _get_refresh_lock(client_id: str) -> RefreshLock:
-    """Get or create a refresh lock for this client."""
-    if client_id not in _refresh_locks:
-        _refresh_locks[client_id] = RefreshLock(client_id)
-    return _refresh_locks[client_id]
+    """A new lock handle per call. The lockfile is shared, the handle is not:
+    a shared handle's file descriptor gets clobbered when two threads wait on it."""
+    return RefreshLock(client_id)
+
+
+# ---------------------------------------------------------------------------
+# Refresh-token rotation journal
+#
+# Some banks (Lloyds Banking Group among them) invalidate the old refresh
+# token the moment TrueLayer hands out a new one. The new token only reaches
+# Securo in the *successful* result of sync(), so if anything after the refresh
+# fails (429, a 5xx, a timeout, an unsupported endpoint) the rotated token is
+# thrown away, Securo keeps the dead one, and the next sync gets invalid_grant,
+# which is shown as "consent expired". This journal records old -> new so the
+# next refresh can follow the chain to the live token.
+# ---------------------------------------------------------------------------
+
+_JOURNAL_MAX = 50
+
+
+def _fp(token: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(token.encode()).hexdigest()[:32]
+
+
+def _journal_path(client_id: str) -> str:
+    import hashlib
+
+    base = os.environ.get("TRUELAYER_STATE_DIR") or tempfile.gettempdir()
+    name = hashlib.sha256(client_id.encode()).hexdigest()[:16]
+    return os.path.join(base, f"truelayer_rotations_{name}.json")
+
+
+def _read_journal(client_id: str) -> dict[str, Any]:
+    try:
+        with open(_journal_path(client_id), "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _latest_refresh(client_id: str, refresh: str) -> str:
+    """Follow recorded rotations from ``refresh`` to the newest known token."""
+    journal = _read_journal(client_id)
+    current = refresh
+    for _ in range(_JOURNAL_MAX):
+        entry = journal.get(_fp(current))
+        nxt = entry.get("next") if isinstance(entry, dict) else None
+        if not isinstance(nxt, str) or not nxt or nxt == current:
+            break
+        current = nxt
+    return current
+
+
+def _remember_rotation(client_id: str, old: str, new: str) -> None:
+    journal = _read_journal(client_id)
+    journal[_fp(old)] = {"next": new, "at": time.time()}
+    if len(journal) > _JOURNAL_MAX:
+        newest = sorted(journal.items(), key=lambda kv: kv[1].get("at", 0), reverse=True)
+        journal = dict(newest[:_JOURNAL_MAX])
+    path = _journal_path(client_id)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(journal, handle)
+        os.replace(tmp, path)
+    except OSError as exc:
+        print(f"truelayer_plugin: could not journal refresh rotation: {exc}", file=sys.stderr, flush=True)
 
 
 DEFAULT_SCOPES = "accounts balance transactions cards offline_access"
@@ -427,6 +492,9 @@ def random_gb_isp_ip() -> str:
 
 class NeedsAuth(Exception):
     """The consent or token is no longer usable. Securo shows 'expired'."""
+
+    upstream_code: str | None = None
+    upstream_message: str | None = None
 
 
 class RateLimited(Exception):
@@ -754,7 +822,10 @@ def _get_json(
                 exc.code,
             ) from None
         if exc.status == 403:
-            raise NeedsAuth("TrueLayer consent has expired; reconnect this bank in Securo.") from None
+            denied = NeedsAuth("TrueLayer consent has expired; reconnect this bank in Securo.")
+            denied.upstream_code = exc.code
+            denied.upstream_message = exc.message
+            raise denied from None
         if exc.status == 429:
             raise RateLimited("TrueLayer rate-limited this request; Securo will retry later.") from None
         raise
@@ -803,6 +874,29 @@ def _fetch_balance(
     results = payload.get("results") or []
     first = results[0] if results else None
     return first if isinstance(first, dict) else None
+
+
+def _is_consent_loss(exc: NeedsAuth) -> bool:
+    text = f"{exc.upstream_code or ''} {exc.upstream_message or ''}".lower()
+    return any(word in text for word in ("consent", "expired", "revoked", "invalid_token"))
+
+
+def _fetch_optional(url: str, token: str | _AccessToken, psu_ip: str | None = None):
+    """For feeds a bank may simply not offer (cards, pending). Some providers,
+    Lloyds Banking Group included, answer 403 for those, which must not be
+    mistaken for the whole consent having expired."""
+    try:
+        return _fetch_collection(url, token, psu_ip)
+    except NeedsAuth as exc:
+        if _is_consent_loss(exc):
+            raise
+        print(
+            f"truelayer_plugin: 403 on optional feed {urllib.parse.urlsplit(url).path}; "
+            f"treating as unsupported ({exc.upstream_code or 'no code'}: {exc.upstream_message})",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -906,6 +1000,9 @@ def _refresh_token(client_id: str, client_secret: str, refresh: str) -> tuple[st
     # causes both to try refreshing the same token simultaneously.
     lock = _get_refresh_lock(client_id)
     with lock:
+        # Another sync may have rotated the token while we waited for the lock
+        # (or a previous sync rotated it and then failed before saving it).
+        refresh = _latest_refresh(client_id, refresh)
         try:
             data = _post_token(
                 client_id,
@@ -953,6 +1050,7 @@ def _refresh_token(client_id: str, client_secret: str, refresh: str) -> tuple[st
         }
         
         if rotated:
+            _remember_rotation(client_id, refresh, str(new_refresh))
             print(
                 f"truelayer_plugin._refresh_token: refresh token rotated for client_id={client_id}",
                 file=sys.stderr,
@@ -1340,7 +1438,7 @@ class Plugin:
         # The end-user's real IP, forwarded as X-PSU-IP on data calls. Prefer a
         # genuine address supplied in the config/context; otherwise pick one
         # from the bundled GB ISP ranges. This stays off the network entirely.
-        psu_ip = _psu_ip(context, params) or random_gb_isp_ip()
+        psu_ip = _psu_ip(context, params)
         state = dict(params.get("state") or {})
         balances: dict[str, str] = {
             str(key): str(value) for key, value in (state.get("balances") or {}).items()
@@ -1390,7 +1488,7 @@ class Plugin:
         sources: list[tuple[dict[str, Any], bool, str]] = []
         for record in _fetch_collection(f"{api}/data/v1/accounts", token, psu_ip) or []:
             sources.append((record, False, f"account:{record.get('account_id')}"))
-        for record in _fetch_collection(f"{api}/data/v1/cards", token, psu_ip) or []:
+        for record in _fetch_optional(f"{api}/data/v1/cards", token, psu_ip) or []:
             sources.append((record, True, f"card:{record.get('account_id')}"))
 
         accounts: list[dict[str, Any]] = []
@@ -1435,7 +1533,7 @@ class Plugin:
             # Securo shows pending + posted rows. 404/501 means the provider
             # has no pending feed; keep the settled rows. Any pending row stays
             # visible but is made balance-neutral by map_transactions.
-            pending = _fetch_collection(
+            pending = _fetch_optional(
                 f"{api}/data/v1/{kind}/{quoted}/transactions/pending", token, psu_ip
             )
             transactions = None
