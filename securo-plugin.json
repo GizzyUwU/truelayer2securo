@@ -2,7 +2,7 @@
   "id": "gizzy/truelayer2securo",
   "name": "TrueLayer",
   "description": "Sync UK bank accounts and cards from TrueLayer into Securo: stable transaction IDs, pending transactions, balances and automatic token refresh.",
-  "version": "1.2.13",
+  "version": "1.2.14",
   "repository": "https://github.com/gizzy/truelayer2securo",
   "license": "MIT",
   "min_securo_version": "0.21.0",
@@ -25,6 +25,10 @@
     {
       "host": "api.truelayer-sandbox.com",
       "purpose": "Same data reads for sandbox apps."
+    },
+    {
+      "host": "error.gizzy.tech",
+      "purpose": "Let me diagnose issues in my own sentry"
     }
   ],
   "contributes": {
@@ -74,6 +78,24 @@
           {
             "key": "psu_ip",
             "label": "Your real public IP for X-PSU-IP (optional, e.g. 203.0.113.7)",
+            "required": false,
+            "secret": false
+          },
+          {
+            "key": "sentry_dsn",
+            "label": "Sentry DSN (optional, sends verbose logs to Sentry)",
+            "required": false,
+            "secret": false
+          },
+          {
+            "key": "sentry_verbose",
+            "label": "Sentry verbosity: true (default, every step) or false (errors and warnings only)",
+            "required": false,
+            "secret": false
+          },
+          {
+            "key": "sentry_environment",
+            "label": "Sentry environment tag (optional, default production)",
             "required": false,
             "secret": false
           }

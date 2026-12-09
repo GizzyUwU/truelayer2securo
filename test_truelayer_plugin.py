@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 import io
+from email.message import Message
 import ipaddress
 import json
 import pathlib
@@ -1047,7 +1048,8 @@ class TokenRecoveryTests(unittest.TestCase):
             "error_details": {"reason": "consent_expired", "provider": "mock"},
         }
         body = json.dumps(payload).encode()
-        headers = {"X-TL-Correlation-Id": "corr-123"}
+        headers = Message()
+        headers["X-TL-Correlation-Id"] = "corr-123"
         exc = urllib.error.HTTPError(
             "https://api.truelayer.com/data/v1/accounts/a/transactions",
             401,
@@ -1115,7 +1117,7 @@ class PendingSettlementTests(unittest.TestCase):
         """When a pending transaction settles, TrueLayer often assigns a new transaction_id.
         The plugin should detect this by matching amount/merchant/date and remove the pending duplicate."""
         account = {"account_id": "acc-1", "display_name": "Current", "currency": "GBP"}
-        
+
         # Posted transaction with new ID (settled version)
         posted = {
             "transaction_id": "posted-123",
@@ -1126,7 +1128,7 @@ class PendingSettlementTests(unittest.TestCase):
             "description": "Contactless Payment SumUp *AM10 RETAIL LTD GOOGLE 1947 2026-11-28",
             "status": "booked",
         }
-        
+
         # Pending transaction with different ID (original pending version)
         pending = {
             "transaction_id": "pending-456",
@@ -1158,7 +1160,7 @@ class PendingSettlementTests(unittest.TestCase):
 
         synced = result["data"]["accounts"][0]
         transactions = synced["transactions"]
-        
+
         # Should only have 1 transaction (the posted one), not 2
         self.assertEqual(len(transactions), 1, "Pending transaction should be deduplicated when settled")
         self.assertEqual(transactions[0]["status"], "posted")
@@ -1168,7 +1170,7 @@ class PendingSettlementTests(unittest.TestCase):
     def test_pending_transaction_kept_when_not_settled(self):
         """Pending transactions that haven't settled yet should be kept."""
         account = {"account_id": "acc-1", "display_name": "Current", "currency": "GBP"}
-        
+
         pending = {
             "transaction_id": "pending-789",
             "timestamp": "2026-11-28T15:00:00Z",
@@ -1199,7 +1201,7 @@ class PendingSettlementTests(unittest.TestCase):
 
         synced = result["data"]["accounts"][0]
         transactions = synced["transactions"]
-        
+
         # Should have 1 pending transaction
         self.assertEqual(len(transactions), 1)
         self.assertEqual(transactions[0]["status"], "pending")
@@ -1208,7 +1210,7 @@ class PendingSettlementTests(unittest.TestCase):
     def test_multiple_pending_transactions_only_remove_settled_ones(self):
         """When multiple pending transactions exist, only remove those that have settled."""
         account = {"account_id": "acc-1", "display_name": "Current", "currency": "GBP"}
-        
+
         # One transaction that has settled (posted)
         posted = {
             "transaction_id": "posted-100",
@@ -1219,7 +1221,7 @@ class PendingSettlementTests(unittest.TestCase):
             "description": "Tesco Metro",
             "status": "booked",
         }
-        
+
         # Pending version of the settled transaction (different ID)
         pending_settled = {
             "transaction_id": "pending-200",
@@ -1230,7 +1232,7 @@ class PendingSettlementTests(unittest.TestCase):
             "description": "Tesco",
             "status": "pending",
         }
-        
+
         # Another pending transaction that hasn't settled yet
         pending_unsettled = {
             "transaction_id": "pending-300",
@@ -1262,13 +1264,13 @@ class PendingSettlementTests(unittest.TestCase):
 
         synced = result["data"]["accounts"][0]
         transactions = synced["transactions"]
-        
+
         # Should have 2 transactions: 1 posted (settled) + 1 pending (unsettled)
         self.assertEqual(len(transactions), 2, "Should have posted + 1 pending, not the settled pending duplicate")
-        
+
         statuses = {t["status"] for t in transactions}
         self.assertEqual(statuses, {"posted", "pending"})
-        
+
         amounts = sorted([float(t["amount"]) for t in transactions])
         self.assertEqual(amounts, [7.50, 10.00])
 
@@ -1290,7 +1292,7 @@ class ManifestTests(unittest.TestCase):
         fields = {field["key"] for field in integration["fields"]}
         self.assertTrue({"client_id", "client_secret", "balance_field", "psu_ip"} <= fields)
         hosts = {entry["host"] for entry in manifest["network"]}
-        self.assertTrue(hosts <= plugin_module.HOSTS)
+        self.assertTrue(hosts <= plugin_module.HOSTS | plugin_module.OPTIONAL_HOSTS)
 
 
 if __name__ == "__main__":

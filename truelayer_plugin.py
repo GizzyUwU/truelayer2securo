@@ -38,25 +38,25 @@ import tempfile
 
 class RefreshLock:
     """File-based lock to prevent concurrent refresh token rotations.
-    
+
     When multiple syncs run concurrently (e.g., user clicking sync button
     while a scheduled sync is running), they can race to refresh the same
     refresh token. Lloyds and other banks invalidate the old refresh token
     immediately when issuing a new one, so the second sync fails with
     invalid_grant. This lock ensures only one refresh happens at a time.
     """
-    
+
     def __init__(self, client_id: str):
         # Use a hash of client_id to create a unique lockfile per connection
         import hashlib
         lock_id = hashlib.sha256(client_id.encode()).hexdigest()[:16]
         self.lockfile = os.path.join(
-            tempfile.gettempdir(),
+            _state_dir(),
             f"truelayer_refresh_{lock_id}.lock"
         )
         self.timeout = 30  # seconds
         self._fd = None
-    
+
     def acquire(self) -> bool:
         """Try to acquire the lock. Returns True if successful, False if timeout."""
         start = time.monotonic()
@@ -88,14 +88,14 @@ class RefreshLock:
                     except FileNotFoundError:
                         pass
                     continue
-                
+
                 # Check timeout
                 if time.monotonic() - start > self.timeout:
                     return False
-                
+
                 # Wait a bit before retrying
                 time.sleep(0.1)
-    
+
     def release(self):
         """Release the lock."""
         if self._fd is not None:
@@ -108,12 +108,12 @@ class RefreshLock:
             os.unlink(self.lockfile)
         except FileNotFoundError:
             pass
-    
+
     def __enter__(self):
         if not self.acquire():
             raise TimeoutError("Could not acquire refresh lock - another sync may be running")
         return self
-    
+
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.release()
         return False
@@ -123,6 +123,274 @@ def _get_refresh_lock(client_id: str) -> RefreshLock:
     """A new lock handle per call. The lockfile is shared, the handle is not:
     a shared handle's file descriptor gets clobbered when two threads wait on it."""
     return RefreshLock(client_id)
+
+
+# ---------------------------------------------------------------------------
+# Persistent state dir, event log and failure notification
+#
+# Everything that must survive a container restart (rotation journal, refresh
+# lock, event log, notify marker) lives in one directory. Set
+# TRUELAYER_STATE_DIR to a mounted volume. Without it the plugin falls back to
+# the temp dir, which is wiped on every container recreate, and says so.
+# ---------------------------------------------------------------------------
+
+_LOG_MAX_BYTES = 1_000_000
+_LOG_KEEP = 5
+_state_dir_warned = False
+PLUGIN_VERSION = "1.2.14"
+
+# The plugin sandbox cannot read environment variables, so settings come from
+# the connection's fields (context.config / context.secrets). The matching
+# TRUELAYER_* env vars are still honoured where the runner does expose them.
+_RUNTIME: dict[str, str] = {}
+_CRUMBS: list[dict[str, Any]] = []
+_PENDING: list[dict[str, Any]] = []
+_SENTRY_MAX_PENDING = 300
+_SETTING_KEYS = ("sentry_dsn", "notify_webhook", "data_dir", "sentry_verbose", "sentry_environment")
+
+
+def _setting(name: str, env_name: str | None = None) -> str:
+    value = _RUNTIME.get(name)
+    if value:
+        return value
+    return (os.environ.get(env_name) or "") if env_name else ""
+
+
+def _configure(context: Any) -> None:
+    """Load this run's settings and reset the per-run breadcrumb and Sentry queues."""
+    _RUNTIME.clear()
+    _CRUMBS.clear()
+    _PENDING.clear()
+    for source_name in ("config", "secrets"):
+        source = getattr(context, source_name, None)
+        if isinstance(source, Mapping):
+            for key in _SETTING_KEYS:
+                value = source.get(key)
+                if value not in (None, ""):
+                    _RUNTIME.setdefault(key, str(value).strip())
+
+
+def _state_dir() -> str:
+    global _state_dir_warned
+    configured = _setting("data_dir", "TRUELAYER_STATE_DIR")
+    if configured:
+        try:
+            os.makedirs(configured, mode=0o700, exist_ok=True)
+            if os.access(configured, os.W_OK):
+                return configured
+        except OSError:
+            pass
+    if not _state_dir_warned:
+        _state_dir_warned = True
+        print(
+            "truelayer_plugin: no writable data directory (connection field 'data_dir' or "
+            "TRUELAYER_STATE_DIR); using the temp dir, so file logs and the refresh-token "
+            "journal are lost on container recreate. Sentry still receives events.",
+            file=sys.stderr,
+            flush=True,
+        )
+    return tempfile.gettempdir()
+
+
+_NO_SENTRY_FORWARD = ("failure", "consent_expiring")
+_EVENT_LEVELS = {"data_403": "warning", "refresh_failed": "error", "http_error": "warning"}
+
+
+def _summary(kind: str, fields: Mapping[str, Any]) -> str:
+    parts = [
+        f"{k}={v}"
+        for k, v in fields.items()
+        if v not in (None, "") and isinstance(v, (str, int, float, bool))
+    ]
+    return _clip_log(f"{kind} " + " ".join(parts[:10]), 300)
+
+
+def _event(kind: str, /, **fields: Any) -> None:
+    """Record one event: JSON line in truelayer.log, a breadcrumb, and (when
+    Sentry is configured and verbose) a Sentry info event. Never raises.
+
+    Callers must pass only non-secret fields: no tokens, secrets or codes.
+    """
+    now = dt.datetime.now(dt.UTC).isoformat()
+    clean = {k: v for k, v in fields.items() if v is not None}
+    try:
+        path = os.path.join(_state_dir(), "truelayer.log")
+        record = {"ts": now, "event": kind, **clean}
+        line = json.dumps(record, default=str, separators=(",", ":")) + "\n"
+        try:
+            if os.path.getsize(path) > _LOG_MAX_BYTES:
+                for i in range(_LOG_KEEP - 1, 0, -1):
+                    if os.path.exists(f"{path}.{i}"):
+                        os.replace(f"{path}.{i}", f"{path}.{i + 1}")
+                os.replace(path, f"{path}.1")
+        except OSError:
+            pass
+        fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+            handle.write(line)
+    except Exception:  # logging must never break a sync
+        pass
+    try:
+        _CRUMBS.append(
+            {
+                "timestamp": now,
+                "category": kind,
+                "message": _summary(kind, clean),
+                "data": json.loads(json.dumps(clean, default=str)),
+                "level": _EVENT_LEVELS.get(kind, "info"),
+            }
+        )
+        del _CRUMBS[:-150]
+        if kind.startswith(("sentry_", "notify_")) or kind in _NO_SENTRY_FORWARD:
+            return
+        if _setting("sentry_verbose", "TRUELAYER_SENTRY_VERBOSE").lower() in ("0", "false", "no", "off"):
+            return
+        level = _EVENT_LEVELS.get(kind, "info")
+        status = clean.get("status")
+        if kind == "http" and isinstance(status, int) and status >= 400:
+            level = "warning"
+        _sentry_capture(
+            _summary(kind, clean),
+            level=level,
+            tags={"event": kind, "method": clean.get("method")},
+            extra=clean,
+            fingerprint=["event", kind],
+            client_id=clean.get("client_id") if isinstance(clean.get("client_id"), str) else None,
+        )
+    except Exception:
+        pass
+
+
+def _once(key: str, hours: float) -> bool:
+    """True at most once per ``hours`` for ``key`` (marker file in the state dir)."""
+    import hashlib
+
+    marker = os.path.join(_state_dir(), f"truelayer_once_{hashlib.sha256(key.encode()).hexdigest()[:20]}")
+    try:
+        if time.time() - os.path.getmtime(marker) < hours * 3600:
+            return False
+    except OSError:
+        pass
+    try:
+        with open(marker, "w", encoding="utf-8") as handle:
+            handle.write(str(time.time()))
+    except OSError:
+        pass
+    return True
+
+
+def _sentry_dsn_parts() -> tuple[str, str, str, str] | None:
+    dsn = _setting("sentry_dsn", "TRUELAYER_SENTRY_DSN")
+    if not dsn:
+        return None
+    parts = urllib.parse.urlsplit(dsn)
+    path = parts.path.rstrip("/")
+    project = path.rsplit("/", 1)[-1]
+    prefix = path.rsplit("/", 1)[0]
+    if not (parts.scheme and parts.hostname and parts.username and project):
+        raise ValueError("Sentry DSN is not valid")
+    host = parts.hostname + (f":{parts.port}" if parts.port else "")
+    return f"{parts.scheme}://{host}{prefix}/api/{project}/envelope/", parts.username, host, project
+
+
+def _sentry_capture(
+    message: str,
+    *,
+    level: str = "error",
+    tags: Mapping[str, Any] | None = None,
+    extra: Mapping[str, Any] | None = None,
+    fingerprint: list[str] | None = None,
+    client_id: str | None = None,
+) -> None:
+    """Queue one Sentry event; _flush_sentry() sends the queue in one request.
+
+    Only pass already-masked, non-secret text. Never raises.
+    """
+    try:
+        if not _setting("sentry_dsn", "TRUELAYER_SENTRY_DSN") or len(_PENDING) >= _SENTRY_MAX_PENDING:
+            return
+        import uuid
+
+        event: dict[str, Any] = {
+            "event_id": uuid.uuid4().hex,
+            "timestamp": dt.datetime.now(dt.UTC).isoformat(),
+            "platform": "python",
+            "level": level,
+            "logger": "truelayer_plugin",
+            "message": _clip_log(message, 1000),
+            "release": f"truelayer2securo@{PLUGIN_VERSION}",
+            "environment": _setting("sentry_environment", "TRUELAYER_SENTRY_ENV")
+            or ("sandbox" if client_id and is_sandbox(client_id) else "production"),
+            "tags": {k: str(v) for k, v in (tags or {}).items() if v not in (None, "")},
+            "extra": {k: v for k, v in (extra or {}).items() if v not in (None, "")},
+        }
+        if client_id:
+            event["tags"]["client_id"] = client_id
+        if fingerprint:
+            event["fingerprint"] = fingerprint
+        if level in ("warning", "error", "fatal") and _CRUMBS:
+            event["breadcrumbs"] = {"values": list(_CRUMBS[-100:])}
+        _PENDING.append(event)
+    except Exception:
+        pass
+
+
+def _flush_sentry() -> None:
+    """Send every queued event to Sentry in a single envelope. Never raises."""
+    if not _PENDING:
+        return
+    events = list(_PENDING)
+    _PENDING.clear()
+    try:
+        target = _sentry_dsn_parts()
+        if target is None:
+            return
+        url, key, _host, _project = target
+        now = dt.datetime.now(dt.UTC).isoformat()
+        lines = [json.dumps({"sent_at": now})]
+        for event in events:
+            lines.append(json.dumps({"type": "event"}))
+            lines.append(json.dumps(event, default=str))
+        request = urllib.request.Request(
+            url,
+            data=("\n".join(lines) + "\n").encode(),
+            headers={
+                "Content-Type": "application/x-sentry-envelope",
+                "X-Sentry-Auth": (
+                    f"Sentry sentry_version=7, sentry_key={key}, sentry_client=truelayer2securo/1.0"
+                ),
+                "User-Agent": "truelayer2securo",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=8):
+            pass
+    except Exception as exc:
+        _event("sentry_failed", error=_clip_log(exc, 200), dropped=len(events))
+        print(f"truelayer_plugin: Sentry send failed: {_clip_log(exc, 200)}", file=sys.stderr, flush=True)
+
+
+def _notify_needs_auth(client_id: str, reason: str) -> None:
+    """POST to TRUELAYER_NOTIFY_WEBHOOK (Discord, Slack, ntfy, ...) at most once
+    per 12h per connection, so a failing schedule doesn't spam. Never raises."""
+    url = _setting("notify_webhook", "TRUELAYER_NOTIFY_WEBHOOK")
+    if not url:
+        return
+    try:
+        if not _once(f"notify:{client_id}", 12):
+            return
+        text = f"TrueLayer needs reconnecting in Securo: {reason}"[:1800]
+        request = urllib.request.Request(
+            url,
+            data=json.dumps({"content": text, "text": text}).encode(),
+            headers={"Content-Type": "application/json", "User-Agent": "truelayer2securo"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS):
+            pass
+        _event("notify_sent")
+    except Exception as exc:
+        _event("notify_failed", error=_clip_log(exc, 200))
 
 
 # ---------------------------------------------------------------------------
@@ -149,7 +417,7 @@ def _fp(token: str) -> str:
 def _journal_path(client_id: str) -> str:
     import hashlib
 
-    base = os.environ.get("TRUELAYER_STATE_DIR") or tempfile.gettempdir()
+    base = _state_dir()
     name = hashlib.sha256(client_id.encode()).hexdigest()[:16]
     return os.path.join(base, f"truelayer_rotations_{name}.json")
 
@@ -210,6 +478,11 @@ HOSTS = frozenset(
         "api.truelayer.com",
         "api.truelayer-sandbox.com",
     }
+)
+# Optional egress hosts declared in the manifest for Sentry only. Deliberately
+# kept out of HOSTS, which also decides which TrueLayer pagination URLs are trusted.
+OPTIONAL_HOSTS = frozenset(
+    {"*.ingest.sentry.io", "*.ingest.us.sentry.io", "*.ingest.de.sentry.io"}
 )
 CARD_KINDS = frozenset({"credit_card", "checking", "savings"})
 LIABILITY_ACCOUNT_TYPES = frozenset({"credit_card", "loan"})
@@ -549,6 +822,13 @@ def _clip_log(text: Any, limit: int = 500) -> str:
     return value if len(value) <= limit else f"{value[:limit]}..."
 
 
+def safe_client_id(context: Any) -> str | None:
+    config = getattr(context, "config", None)
+    if isinstance(config, Mapping) and config.get("client_id"):
+        return str(config["client_id"])
+    return None
+
+
 def _log_failure(method: str, exc: BaseException, params: Any, context: Any) -> None:
     """Print one safe error line to stderr; the runner logs it as plugin output."""
     values = _sensitive_values(
@@ -568,6 +848,38 @@ def _log_failure(method: str, exc: BaseException, params: Any, context: Any) -> 
             if params.get(key):
                 safe[key] = str(params[key])
 
+    _event(
+        "failure",
+        method=method,
+        error_type=type(exc).__name__,
+        message=message,
+        status=getattr(exc, "status", None),
+        upstream_code=_mask(str(getattr(exc, "upstream_code", None) or getattr(exc, "code", None) or ""), values) or None,
+        upstream_message=_mask(_clip_log(getattr(exc, "upstream_message", None) or "", 300), values) or None,
+        client_id=safe_client_id(context),
+    )
+    code = _mask(str(getattr(exc, "upstream_code", None) or getattr(exc, "code", None) or ""), values)
+    _sentry_capture(
+        f"{method} failed: {type(exc).__name__}: {message}",
+        level="warning"
+        if isinstance(exc, RateLimited) or (isinstance(exc, UpstreamError) and exc.status == 401)
+        else "error",
+        tags={
+            "method": method,
+            "error_type": type(exc).__name__,
+            "status": getattr(exc, "status", None),
+            "upstream_code": code,
+        },
+        extra={
+            "upstream_message": _mask(_clip_log(getattr(exc, "upstream_message", None) or "", 300), values),
+            "since": safe.get("since"),
+        },
+        fingerprint=[method, type(exc).__name__, code or str(getattr(exc, "status", None) or "")],
+        client_id=safe_client_id(context),
+    )
+    if isinstance(exc, NeedsAuth) and method == "sync":
+        _notify_needs_auth(safe_client_id(context) or "unknown", message)
+
     print(
         f"truelayer_plugin.{method} failed: {type(exc).__name__}: {message}{extra} "
         f"context={json.dumps(safe, sort_keys=True)}",
@@ -584,11 +896,34 @@ def _logged(method: str):
     def decorate(func):
         @functools.wraps(func)
         def wrapper(self, params: Any, context: Any):
+            _configure(context)
+            started = time.monotonic()
+            ok = False
+            _event(
+                "run_start",
+                method=method,
+                version=PLUGIN_VERSION,
+                client_id=safe_client_id(context),
+                sentry=bool(_setting("sentry_dsn", "TRUELAYER_SENTRY_DSN")),
+                webhook=bool(_setting("notify_webhook", "TRUELAYER_NOTIFY_WEBHOOK")),
+                data_dir=bool(_setting("data_dir", "TRUELAYER_STATE_DIR")),
+            )
             try:
-                return func(self, params, context)
+                result = func(self, params, context)
+                ok = True
+                return result
             except Exception as exc:
                 _log_failure(method, exc, params, context)
                 raise
+            finally:
+                _event(
+                    "run_end",
+                    method=method,
+                    ok=ok,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    client_id=safe_client_id(context),
+                )
+                _flush_sentry()
 
         return wrapper
 
@@ -771,17 +1106,49 @@ def _request(
         headers["X-PSU-IP"] = psu_ip
 
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    split = urllib.parse.urlsplit(url)
+    where = {
+        "http_method": method,
+        "host": split.hostname,
+        "path": split.path,
+        "query": split.query or None,
+    }
+    started = time.monotonic()
     try:
         with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
             raw = response.read()
+            _event(
+                "http",
+                status=getattr(response, "status", 200),
+                ms=int((time.monotonic() - started) * 1000),
+                bytes=len(raw),
+                tl_correlation_id=_tl_correlation_id(getattr(response, "headers", None)),
+                **where,
+            )
     except urllib.error.HTTPError as exc:
         payload = _read_json(exc)
         message = _error_message(payload) or f"HTTP {exc.code}"
         correlation = _tl_correlation_id(getattr(exc, "headers", None))
+        _event(
+            "http_error",
+            status=exc.code,
+            ms=int((time.monotonic() - started) * 1000),
+            upstream_code=_error_code(payload),
+            upstream_message=_clip_log(message, 300),
+            tl_correlation_id=correlation,
+            **where,
+        )
         if correlation:
             message = f"{message} (tl-correlation-id: {correlation})"
         raise UpstreamError(exc.code, message, _error_code(payload)) from None
     except urllib.error.URLError as exc:
+        _event(
+            "http_error",
+            status=None,
+            ms=int((time.monotonic() - started) * 1000),
+            upstream_message=f"network error: {exc.reason}",
+            **where,
+        )
         raise UpstreamError(None, f"network error: {exc.reason}") from None
 
     try:
@@ -822,6 +1189,12 @@ def _get_json(
                 exc.code,
             ) from None
         if exc.status == 403:
+            _event(
+                "data_403",
+                path=urllib.parse.urlsplit(url).path,
+                upstream_code=exc.code,
+                upstream_message=_clip_log(exc.message, 300),
+            )
             denied = NeedsAuth("TrueLayer consent has expired; reconnect this bank in Securo.")
             denied.upstream_code = exc.code
             denied.upstream_message = exc.message
@@ -1002,6 +1375,7 @@ def _refresh_token(client_id: str, client_secret: str, refresh: str) -> tuple[st
     with lock:
         # Another sync may have rotated the token while we waited for the lock
         # (or a previous sync rotated it and then failed before saving it).
+        original_refresh = refresh
         refresh = _latest_refresh(client_id, refresh)
         try:
             data = _post_token(
@@ -1013,7 +1387,17 @@ def _refresh_token(client_id: str, client_secret: str, refresh: str) -> tuple[st
                     "refresh_token": refresh,
                 },
             )
-        except NeedsAuth as exc:
+        except (NeedsAuth, UpstreamError) as exc:
+            _event(
+                "refresh_failed",
+                error_type=type(exc).__name__,
+                status=getattr(exc, "status", None),
+                upstream_code=getattr(exc, "code", None),
+                message=_clip_log(exc, 300),
+                used_journal_token=(refresh != original_refresh),
+            )
+            if not isinstance(exc, NeedsAuth):
+                raise
             # Lloyds and some other banks revoke consent more aggressively when they
             # see refresh token reuse. If the refresh fails with invalid_grant but
             # the error message mentions the refresh token specifically, it's likely
@@ -1027,7 +1411,7 @@ def _refresh_token(client_id: str, client_secret: str, refresh: str) -> tuple[st
                     f"Reconnect in Securo. (Original: {exc})"
                 ) from None
             raise
-        
+
         new_access = data.get("access_token")
         if not isinstance(new_access, str) or not new_access:
             raise UpstreamError(None, "TrueLayer returned no access token when refreshing")
@@ -1037,18 +1421,19 @@ def _refresh_token(client_id: str, client_secret: str, refresh: str) -> tuple[st
         except (TypeError, ValueError):
             seconds = 3600
         expires_at = (dt.datetime.now(dt.UTC) + dt.timedelta(seconds=seconds)).isoformat()
-        
+
         # Track if TrueLayer rotated the refresh token
         new_refresh = data.get("refresh_token")
         rotated = new_refresh and new_refresh != refresh
-        
+
         patch = {
             "access_token": new_access,
             # TrueLayer may omit this on refresh; the old token is still valid then.
             "refresh_token": str(new_refresh or refresh),
             "expires_at": expires_at,
         }
-        
+
+        _event("refresh_ok", rotated=bool(rotated), expires_in=seconds)
         if rotated:
             _remember_rotation(client_id, refresh, str(new_refresh))
             print(
@@ -1056,7 +1441,7 @@ def _refresh_token(client_id: str, client_secret: str, refresh: str) -> tuple[st
                 file=sys.stderr,
                 flush=True,
             )
-        
+
         return new_access, patch
 
 
@@ -1095,7 +1480,13 @@ def _access_token(context: Any) -> tuple[str, dict[str, str]]:
         raise NeedsAuth("This TrueLayer connection hasn't finished signing in; reconnect it.")
 
     if access and not _needs_refresh(context.secrets.get("expires_at")):
+        _event("token_reused", expires_at=str(context.secrets.get("expires_at") or ""))
         return access, {}
+    _event(
+        "token_refresh_needed",
+        had_access_token=bool(access),
+        expires_at=str(context.secrets.get("expires_at") or ""),
+    )
 
     client_secret = _client_secret(context)
     if not client_secret:
@@ -1374,13 +1765,17 @@ class Plugin:
         refresh = str(context.secrets.get("refresh_token") or "")
         if refresh:
             try:
-                return {"url": build_reauth_url(client_id, refresh, redirect_uri, state)}
+                url = build_reauth_url(client_id, refresh, redirect_uri, state)
+                _event("oauth_url", mode="reauth", client_id=client_id)
+                return {"url": url}
             except UpstreamError as exc:
+                _event("oauth_url_reauth_rejected", status=exc.status, upstream_code=exc.code, message=_clip_log(exc, 200))
                 # Reauth is only available while the old connection is still in
                 # TrueLayer's grace window. Outside it (or if the endpoint is
                 # unavailable), a full authorization is the only way back.
                 if exc.status not in (400, 401, 404):
                     raise
+        _event("oauth_url", mode="full", client_id=client_id, providers=_providers(context))
         return {"url": build_auth_url(client_id, redirect_uri, state, _providers(context))}
 
     @_logged("oauth_exchange")
@@ -1416,6 +1811,13 @@ class Plugin:
         except (TypeError, ValueError):
             seconds = 3600
         expires_at = (dt.datetime.now(dt.UTC) + dt.timedelta(seconds=seconds)).isoformat()
+        _event(
+            "oauth_exchange_ok",
+            client_id=client_id,
+            expires_in=seconds,
+            refresh_token_returned=bool(data.get("refresh_token")),
+            scope=data.get("scope"),
+        )
         return {
             "secrets": {
                 "access_token": access,
@@ -1432,6 +1834,23 @@ class Plugin:
         if not client_id:
             raise NeedsAuth("Add your TrueLayer client ID in the connection settings.")
 
+        started_at = time.monotonic()
+        last_auth = str(context.secrets.get("last_auth_at") or "")
+        days_since_auth = None
+        with suppress(ValueError, TypeError):
+            days_since_auth = (
+                dt.datetime.now(dt.UTC) - dt.datetime.fromisoformat(last_auth.replace("Z", "+00:00"))
+            ).days
+        _event(
+            "sync_start",
+            client_id=client_id,
+            since_param=str(params.get("since") or ""),
+            last_auth_at=last_auth or None,
+            days_since_auth=days_since_auth,
+            history_days=_history_days(context),
+            card_kind=_card_kind(context),
+            balance_field=_balance_field(context),
+        )
         access, token_patch = _access_token(context)
         token = _AccessToken(access, token_patch, context)
         api = api_base_url(client_id)
@@ -1452,15 +1871,15 @@ class Plugin:
         me_payload: dict[str, Any] | None = None
         with suppress(NeedsAuth, RateLimited, UpstreamError, ValueError, TypeError, KeyError):
             me_payload = _fetch_balance(f"{api}/data/v1/me", token, psu_ip)
-        
+
         if me_payload:
             consent_status = me_payload.get("consent_status")
             consent_expires_at = me_payload.get("consent_expires_at")
-            
+
             # If consent is already expired, fail fast before attempting data calls
             if consent_status and str(consent_status).lower() in ("expired", "revoked"):
                 raise NeedsAuth("TrueLayer consent has expired; reconnect this bank in Securo.")
-            
+
             # Warn if consent is about to expire (within 7 days)
             if consent_expires_at:
                 try:
@@ -1470,13 +1889,30 @@ class Plugin:
                         expiry = expiry.replace(tzinfo=dt.timezone.utc)
                     days_until_expiry = (expiry - dt.datetime.now(dt.UTC)).days
                     if 0 <= days_until_expiry <= 7:
+                        if _once(f"consent_warn:{client_id}", 24):
+                            _sentry_capture(
+                                f"Bank consent expires in {days_until_expiry} day(s)",
+                                level="warning",
+                                tags={"method": "sync", "error_type": "ConsentExpiring"},
+                                extra={"consent_expires_at": str(consent_expires_at)},
+                                fingerprint=["consent-expiring"],
+                                client_id=client_id,
+                            )
                         state["consent_warning"] = (
                             f"Consent expires in {days_until_expiry} day{'s' if days_until_expiry != 1 else ''}. "
                             "Please reconnect soon to avoid interruption."
                         )
                 except (ValueError, AttributeError):
                     pass
-            
+
+            _event(
+                "consent_status",
+                consent_status=consent_status,
+                consent_expires_at=consent_expires_at,
+                provider=(me_payload.get("provider") or {}).get("provider_id")
+                if isinstance(me_payload.get("provider"), dict)
+                else None,
+            )
             # Store consent metadata
             if consent_status is not None:
                 state["consent_status"] = str(consent_status)
@@ -1491,6 +1927,12 @@ class Plugin:
         for record in _fetch_optional(f"{api}/data/v1/cards", token, psu_ip) or []:
             sources.append((record, True, f"card:{record.get('account_id')}"))
 
+        _event(
+            "feeds",
+            sources=len(sources),
+            cards=sum(1 for _r, is_card, _e in sources if is_card),
+            since=since,
+        )
         accounts: list[dict[str, Any]] = []
         seen: set[str] = set()
         for record, is_card, external_id in sources:
@@ -1550,51 +1992,51 @@ class Plugin:
                         else item
                         for item in feed
                     ]
-                    
+
                     # When a pending transaction settles, TrueLayer often assigns it a new
                     # transaction_id. Match by amount, date proximity, and merchant to detect
                     # duplicates and keep only the posted version.
                     posted_items = [item for item in feed if str(item.get("status") or "").lower() != "pending"]
                     pending_to_keep = []
-                    
+
                     for pending_item in pending:
                         pending_amount = pending_item.get("amount")
                         pending_date_str = pending_item.get("timestamp", "")[:10]
                         pending_merchant = str(pending_item.get("merchant_name") or pending_item.get("description") or "").lower()
-                        
+
                         # Try to find a matching posted transaction
                         matched = False
                         for posted_item in posted_items:
                             posted_amount = posted_item.get("amount")
                             posted_date_str = posted_item.get("timestamp", "")[:10]
                             posted_merchant = str(posted_item.get("merchant_name") or posted_item.get("description") or "").lower()
-                            
+
                             # Match if same amount and either same date or 1-day difference
                             if pending_amount == posted_amount:
                                 try:
                                     pending_date = dt.date.fromisoformat(pending_date_str)
                                     posted_date = dt.date.fromisoformat(posted_date_str)
                                     date_diff = abs((posted_date - pending_date).days)
-                                    
+
                                     # Also check if merchant names overlap significantly
                                     merchant_match = (
                                         pending_merchant in posted_merchant
                                         or posted_merchant in pending_merchant
                                         or len(set(pending_merchant.split()) & set(posted_merchant.split())) >= 2
                                     )
-                                    
+
                                     if date_diff <= 1 and merchant_match:
                                         # This pending transaction has settled - skip it
                                         matched = True
                                         break
                                 except (ValueError, TypeError):
                                     pass
-                        
+
                         if not matched:
                             pending_to_keep.append(_as_pending(pending_item))
-                    
+
                     feed.extend(pending_to_keep)
-                
+
                 transactions = map_transactions(
                     feed,
                     external_id,
@@ -1626,6 +2068,17 @@ class Plugin:
                 balances[external_id] = _money(-posted_total if is_liability else posted_total)
                 balance_source = "transactions"
             current_balance = balances.get(external_id, "0.00")
+            _event(
+                "account_synced",
+                account=_fp(external_id)[:8],
+                account_type=account_type,
+                feed=kind,
+                raw_transactions=None if raw_transactions is None else len(raw_transactions),
+                pending=None if pending is None else len(pending),
+                mapped=None if transactions is None else len(transactions),
+                balance_source=balance_source,
+                balance_present=balance is not None,
+            )
             print(
                 f"truelayer_plugin.sync balance external_id={external_id} type={account_type} "
                 f"source={balance_source} field={source_field} "
@@ -1650,6 +2103,13 @@ class Plugin:
                 account["transactions"] = transactions
             accounts.append(account)
 
+        _event(
+            "sync_done",
+            accounts=len(accounts),
+            transactions=sum(len(a.get("transactions") or []) for a in accounts),
+            token_rotated=bool(token.patch),
+            sync_ms=int((time.monotonic() - started_at) * 1000),
+        )
         state["balances"] = balances
         state["last_sync"] = today.isoformat()
         result: dict[str, Any] = {"state": state}
